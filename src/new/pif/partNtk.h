@@ -62,7 +62,7 @@ namespace pif
 			m_pOriginNtk = pNtk;
 			m_pMappedNtk = NULL;
 		}
-		Abc_Ntk_t *getResNtk() { return m_pMappedNtk; }
+		Abc_Ntk_t *getResNtk() { return m_fPipelineFailed ? NULL : m_pMappedNtk; }
 		uint32_t getNParts() { return m_nParts; }
 
 		void runPipeline();
@@ -70,7 +70,7 @@ namespace pif
 		void partOriginNtk();
 		void tagSubNtkPorts();
 		void optimizeSubNtks();
-		void alignInterfaces();
+		bool alignInterfaces();
 		void mergeAndOutput();
 
 		void printTimeStats();
