@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <limits.h> // PATH_MAX
 #include <libgen.h>		  // dirname
+#include <cstdlib>
 
 using Clock = std::chrono::high_resolution_clock;
 
@@ -281,7 +282,20 @@ namespace pif
 				if (access(rcCandidate.c_str(), R_OK) == 0)
 					m_abcRc = rcCandidate;
 				else
-					m_abcRc = "abc.rc"; // fallback
+				{
+					// A missing resource file must not abort the child command:
+					// `source abc.rc` failing before read_blif would leave every
+					// child without a readable result. Source an empty file when
+					// the aliases are unavailable so the built-in script still
+					// runs; recipes that need aliases should install abc.rc next
+					// to the ABC binary.
+#ifdef _WIN32
+					m_abcRc = "NUL";
+#else
+					m_abcRc = "/dev/null";
+#endif
+					ylog("[Warn] abc.rc not found next to the ABC binary; child jobs run without resource aliases.\n");
+				}
 			}
 		}
 
@@ -399,7 +413,16 @@ namespace pif
 		}
 
 		// Phase 3: Align & Merge
-		alignInterfaces();
+		if (!alignInterfaces())
+		{
+			// A child result with an incompatible interface leaves the parent
+			// with no accepted output even though every child process exited 0.
+			m_pMappedNtk = NULL;
+			auto end_flow = Clock::now();
+			m_stats.timeTotal = std::chrono::duration<double>(end_flow - start_flow).count();
+			printTimeStats();
+			return;
+		}
 
 		if (!m_vSubNtksOptimized.empty())
 			mergeAndOutput();
@@ -1376,17 +1399,18 @@ namespace pif
 				 m_nChildOk, m_nChildFallback, m_nChildFailure);
 	}
 
-	void PartNtk::alignInterfaces()
+	bool PartNtk::alignInterfaces()
 	{
 		vector<Abc_Ntk_t *> &targetNtks = m_vSubNtksOptimized;
 		if (targetNtks.empty())
-			return;
+			return true;
 
 		auto start = Clock::now();
 
 		ylog("Aligning interfaces via anchor names...\n");
 		std::unordered_map<std::string, Abc_Obj_t *> globalAnchorMap;
 		int linkCount = 0;
+		int dangling = 0;
 
 		// Pass 1: 注册锚点 (Pseudo-PO)
 		for (auto pNtk : targetNtks)
@@ -1411,8 +1435,9 @@ namespace pif
 		}
 
 		// Pass 2: 连接负载 (Pseudo-PI)
-		for (auto pNtk : targetNtks)
+		for (size_t ni = 0; ni < targetNtks.size(); ni++)
 		{
+			Abc_Ntk_t *pNtk = targetNtks[ni];
 			if (!pNtk)
 				continue;
 			Abc_Obj_t *pObj;
@@ -1430,7 +1455,21 @@ namespace pif
 					}
 					else
 					{
-						ylog("[Error] Dangling Cut PI: %s\n", name.c_str());
+						// A cut input with no matching cut output cannot be
+						// driven by the merge. In strict mode this is a hard
+						// child-interface failure and names the responsible sub
+						// network and port; the default route keeps the historical
+						// warning-and-continue behavior.
+						if (m_fStrict)
+						{
+							ylog("[PIF-STRICT] child %zu cut PI `%s' has no matching cut PO; "
+								 "incompatible child result interface.\n", ni, name.c_str());
+							dangling++;
+						}
+						else
+						{
+							ylog("[Error] Dangling Cut PI: %s\n", name.c_str());
+						}
 					}
 				}
 				else
@@ -1439,10 +1478,18 @@ namespace pif
 				}
 			}
 		}
-		ylog("  -> Restored %d cross-boundary connections.\n", linkCount);
+		ylog("  -> Restored %d cross-boundary connections (%d anchor PO(s), %d dangling cut PI(s)%s).\n",
+			 linkCount, (int)globalAnchorMap.size(), dangling, m_fStrict ? ", strict" : "");
 
 		auto end = Clock::now();
 		m_stats.timeAlign = std::chrono::duration<double>(end - start).count();
+		if (dangling > 0)
+		{
+			m_nChildFailure = std::max(m_nChildFailure, dangling);
+			m_fPipelineFailed = true;
+			return false;
+		}
+		return true;
 	}
 
 	void PartNtk::mergeAndOutput()
@@ -1494,7 +1541,8 @@ namespace pif
 				if (pNtk && !Abc_NtkIsStrash(pNtk))
 					pNtk = ToAigForm(pNtk);
 			}
-			alignInterfaces();
+			if (!alignInterfaces())
+				return;
 			fAnyLogic = false;
 		}
 		bool isMapped = fAnyLogic;
@@ -1523,6 +1571,7 @@ namespace pif
 		if (pMergedNtk == NULL)
 		{
 			ylog("[Error] Merge failed (Result is NULL).\n");
+			m_fPipelineFailed = true;
 			return;
 		}
 

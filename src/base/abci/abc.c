@@ -877,6 +877,15 @@ static int Abc_CommandPif(Abc_Frame_t *pAbc, int argc, char **argv)
 								  nMaxConcurrent, tmpDir, fStrict);
 		if (pNtkRes == NULL) {
 			Abc_Print(-1, "pif has failed.\n");
+			if (fStrict) {
+				// The batch interpreter does not turn a command's nonzero status
+				// into a process exit, and a later command would otherwise keep
+				// running on the unmerged network. Strict mode promises the
+				// caller (the Yosys abc pass) a real failure signal.
+				fflush(stdout);
+				fflush(stderr);
+				exit(1);
+			}
 			return 1;
 		}
 
